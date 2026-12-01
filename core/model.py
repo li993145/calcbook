@@ -51,6 +51,15 @@ LEGACY_DEFAULT_WIDTHS = {'code': 120, 'name': 200, 'part': 130,
 # 避免「清单编号 A2-001」这类文本被当成公式。
 NON_CALC_COLUMNS = {'seq', 'code', 'name', 'unit', 'img', 'no_count'}
 
+# V5.1：标识列（清单编号 / 项目名称 / 计量单位）必须以 '=' 开头才算公式。
+# 否则「A2-001」「B2」这类清单编号、型号串会被误判成单元格引用。
+STRICT_EQ_COLUMNS = {'code', 'name', 'unit'}
+
+# V5.1：明细子目标记 —— 导航栏右键「插入明细子目」建出来的表。
+# 这样的表每一格都能设公式（含清单编号 / 项目名称 / 计量单位 / 工程量），
+# 普通分部（不含下级的普通表）保持原有行为，零回归。
+DETAIL_FLAG = 'is_detail'
+
 # 工程文件里的列字母方案版本号。1=V3.9 旧方案（工程量固定 A），
 # 2=V3.10 物理列方案；老工程打开时按旧映射迁移公式里的地址。
 COL_LETTER_SCHEME = 2
@@ -149,7 +158,7 @@ def migrate_letter_scheme(proj):
                     row.custom[k] = migrate_text(v)
 
 
-def cell_formula_text(text, addrs=None):
+def cell_formula_text(text, addrs=None, strict=False):
     """判断某个「非公式列」的单元格文本是否按公式计算。
 
     返回 (是否公式, 公式文本)：
@@ -158,6 +167,8 @@ def cell_formula_text(text, addrs=None):
       —— 这样清单编号、备注里的普通文字不会被误算。
 
     addrs 为本分部合法的单元格地址集合。
+    strict=True 时只认显式 '=' 开头的写法（V5.1 明细子目标识列用）：
+    「A2-001」「C30」这类清单编号 / 型号串不会被误判成公式。
     """
     s = str(text or '').strip()
     if not s:
@@ -166,6 +177,8 @@ def cell_formula_text(text, addrs=None):
         body = s[1:].strip()
         # 只写了一个 = 是「还没开始输入」，不当公式，免得单元格误标红
         return (True, body) if body else (False, '')
+    if strict:
+        return False, ''
     if _CJK_RE.search(s):
         return False, ''
     if _MODEL_NO_RE.search(s):
@@ -196,9 +209,29 @@ def cell_source_text(row, key):
 
     内置列在 Row 属性上，自定义列在 Row.custom 里。
     """
+    if key == 'value':
+        # V5.1：明细子目里「工程量」格可以自己写公式/数字，原文存在
+        # value_text 里；普通分部恒为空串（工程量是纯结果列）。
+        return str(getattr(row, 'value_text', '') or '')
     if hasattr(row, key):
         return str(getattr(row, key) or '')
     return str((getattr(row, 'custom', None) or {}).get(key, '') or '')
+
+
+def plain_number_text(v):
+    """标识列里的计算结果用「干净的数字」显示：不带千分位、不补零。
+
+    清单编号写成公式后算出 1002，显示成「1,002.000」显然不合适——
+    那是工程量的显示口径，标识列要的是 1002。
+    """
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if abs(f - round(f)) < 1e-9:
+        return str(int(round(f)))
+    s = ('%.6f' % f).rstrip('0').rstrip('.')
+    return s if s else '0'
 
 
 def cell_display_text(row, key, precision=3, no_count_text=''):
@@ -211,7 +244,12 @@ def cell_display_text(row, key, precision=3, no_count_text=''):
     if key == 'img':
         return ''
     if key == 'value':
-        return fmt_num(getattr(row, 'value', None), precision)
+        v = getattr(row, 'value', None)
+        if v is None:
+            # V5.1：明细子目的工程量格写了公式但没算出来 → 显示原文，
+            # 免得用户以为格子里什么都没写。
+            return str(getattr(row, 'value_text', '') or '')
+        return fmt_num(v, precision)
     if key == 'formula':
         return str(getattr(row, 'formula', '') or '')
     # V3.9：备注列 / 自定义列里写了公式 → 显示算出来的结果
@@ -219,6 +257,10 @@ def cell_display_text(row, key, precision=3, no_count_text=''):
     if calc:
         v = calc.get('value')
         if v is not None:
+            # V5.1：标识列（清单编号 / 项目名称 / 计量单位）算出的是编号，
+            # 用干净的数字显示，不带千分位、不补零。
+            if key in STRICT_EQ_COLUMNS:
+                return plain_number_text(v)
             return fmt_num(v, precision)
     if hasattr(row, key):
         return str(getattr(row, key) or '')
@@ -375,6 +417,13 @@ class Row:
         self.cell_font = {}       # 单元格字体：{列key: {family,size,bold,italic,underline,strikeout,color}}
         self.cell_align = {}      # 单元格对齐：{列key: 'left'/'center'/'right'}（空=默认对齐）
         self.value = None
+        # V5.1：明细子目里「工程量」格自己写公式/数字时的原文。
+        # 普通分部里工程量是纯结果列，这里恒为空串。
+        self.value_text = ''
+        # V5.1：记录当前工程量是由哪段文本算出来的。
+        # 用来区分「公式算出来的值」与「导入/粘贴进来的数字」：
+        # 公式被删掉 → 值跟着清空；本来就没有公式 → 保留手填的数字。
+        self.value_src = ''
         self.error = None
         self.cleaned = ""
         self.img = None            # V3.7.5 图纸：{'data':b64,'fmt','thumb':b64,'path','t'} 或 None
@@ -396,6 +445,11 @@ class Row:
             d['img'] = self.img
         if getattr(self, 'total_row', False):
             d['total_row'] = True
+        # V5.1：明细子目专用字段，老文件没有这两个键（零改动兼容）
+        if getattr(self, 'value_text', ''):
+            d['value_text'] = self.value_text
+        if getattr(self, 'value_src', ''):
+            d['value_src'] = self.value_src
         return d
 
     @classmethod
@@ -428,6 +482,13 @@ class Section:
         # V3.9.1：分部自己的附加列（如新建明细子目时自动加的「构件数量」）。
         # 项目默认列保持 9 列不变，附加列只在本分部显示、参与本分部运算。
         self.extra_columns = []
+        # V5.1：明细子目标记。导航栏右键「插入明细子目」建出来的表，
+        # 每一格都能写公式（含清单编号 / 项目名称 / 计量单位 / 工程量）；
+        # 普通分部保持原有行为（标识列不能写公式），零回归。
+        self.is_detail = False
+        # V5.1：本分部自己的列序（列 key 列表）。留空 = 沿用项目默认列序
+        # （附加列插在「工程量」之后）；有值 = 可以在任意位置插入列。
+        self.col_order = []
 
     def add_child(self, name="新建分部"):
         c = Section(name, self)
@@ -453,6 +514,11 @@ class Section:
         ec = getattr(self, 'extra_columns', None)
         if ec:                                # 有分部自己的列才写盘
             d['extra_columns'] = [dict(c) for c in ec]
+        if getattr(self, 'is_detail', False):  # V5.1 明细子目标记（老文件零改动）
+            d['is_detail'] = True
+        co = list(getattr(self, 'col_order', None) or [])
+        if co:                                  # V5.1 本分部自定义列序
+            d['col_order'] = list(co)
         return d
 
     @classmethod
@@ -465,6 +531,9 @@ class Section:
         s.col_titles = dict(ct) if isinstance(ct, dict) else {}
         ec = d.get('extra_columns')
         s.extra_columns = [dict(c) for c in ec] if isinstance(ec, list) else []
+        s.is_detail = bool(d.get('is_detail', False))   # V5.1 明细子目标记
+        co = d.get('col_order')
+        s.col_order = [str(k) for k in co] if isinstance(co, list) else []
         s.rows = [Row.from_dict(x) for x in d.get('rows', [])]
         s.children = [cls.from_dict(x, s) for x in d.get('children', [])]
         return s
@@ -547,12 +616,35 @@ class Project:
         """某分部实际显示的列：项目列 + 该分部自己的附加列。
 
         V3.9.1：默认 9 列不含「构件数量」；新建明细子目时只给那个分部
-        加一列，其它分部看到的仍是项目默认列。附加列插在「工程量」后面。
+            加一列，其它分部看到的仍是项目默认列。附加列插在「工程量」后面。
+        V5.1：分部可以用 col_order 定制自己的列序——在任意位置插入列。
+            没有 col_order 的表走老逻辑，零回归。
         """
         out = list(self.columns or [])
         extra = list(getattr(sec, 'extra_columns', None) or []) if sec else []
         if not extra:
             return out
+        order = list(getattr(sec, 'col_order', None) or [])
+        if order:
+            # 本分部自定义列序：按 col_order 排，col_order 里没有的列追加到末尾
+            pool = {}
+            for c in out:
+                pool[str(c.get('key', ''))] = c
+            for c in extra:
+                pool.setdefault(str(c.get('key', '')), c)
+            res, used = [], set()
+            for k in order:
+                c = pool.get(k)
+                if c is not None and k not in used:
+                    res.append(c)
+                    used.add(k)
+            for c in out + extra:
+                k = str(c.get('key', ''))
+                if k and k not in used:
+                    res.append(c)
+                    used.add(k)
+            return res
+        # 老逻辑：附加列插在「工程量」后面
         keys = set(str(c.get('key', '')) for c in out)
         titles = set(str(c.get('title', '')).strip() for c in out)
         pos = next((i + 1 for i, c in enumerate(out)
@@ -588,7 +680,85 @@ class Project:
             return False                       # 项目里已有同名列，直接用它
         sec.extra_columns = list(getattr(sec, 'extra_columns', None) or [])
         sec.extra_columns.append(dict(DETAIL_QTY_COLUMN))
+        # V5.1：本表已有自定义列序时，「构件数量」要插到「工程量」后面
+        order = list(getattr(sec, 'col_order', None) or [])
+        if order:
+            qk = str(DETAIL_QTY_COLUMN.get('key', ''))
+            if qk not in order:
+                pos = order.index('value') + 1 if 'value' in order else len(order)
+                order.insert(pos, qk)
+                sec.col_order = order
         return True
+
+    def remap_section_letters(self, sec, old_letters, removed=()):
+        """列位置变化后，修正本分部公式里的单元格地址。
+
+        old_letters：{列key: 变化前的字母}（column_letters 的结果）
+        removed：被删掉的列 key —— 它们原来的地址变成 #REF!（无效引用）。
+
+        列插到中间 / 被删掉时，右边所有列的字母都会平移；不改的话公式会
+        指向隔壁的列，算出来的数悄悄变了——最难查的一类 bug。
+        """
+        from .formula import CELL_REF_RE
+        if sec is None:
+            return
+        old_letters = dict(old_letters or {})
+        new = column_letters(self.effective_columns(sec))
+        removed = set(removed or ())
+        gone = set()
+        for key in removed:
+            lt = str(old_letters.get(key, '') or '').upper()
+            if lt:
+                gone.add(lt)
+        mapping = {}
+        for key, letter in old_letters.items():
+            lt = str(letter or '').upper()
+            if not lt:
+                continue
+            if key in removed:
+                continue
+            nl = new.get(key)
+            if nl and nl != lt:
+                mapping[lt] = nl
+
+        # 旧地址集合：用来判断某个格是不是公式（避免把「A2-001」这种
+        # 清单编号当地址改掉）
+        old_addrs = set()
+        for letter in old_letters.values():
+            if not letter:
+                continue
+            for i in range(1, len(sec.rows) + 1):
+                old_addrs.add('%s%d' % (str(letter).upper(), i))
+
+        def repl(m):
+            letter = m.group(1).upper()
+            if letter in gone:
+                return '#REF!'          # 整段地址都换成无效引用
+            return '%s%s' % (mapping.get(letter, letter), m.group(2))
+
+        def mig(s):
+            return CELL_REF_RE.sub(repl, str(s or ''))
+
+        def is_formula(s):
+            ok, _ = cell_formula_text(s, old_addrs)
+            return ok
+
+        for row in sec.rows:
+            row.formula = mig(row.formula)
+            if getattr(row, 'remark', '') and is_formula(row.remark):
+                row.remark = mig(row.remark)
+            if isinstance(getattr(row, 'custom', None), dict):
+                for k, v in list(row.custom.items()):
+                    if is_formula(v):
+                        row.custom[k] = mig(v)
+            vt = getattr(row, 'value_text', '')
+            if vt and is_formula(vt):
+                row.value_text = mig(vt)
+            # V5.1 明细子目：标识列也可能写公式
+            for k in ('code', 'name', 'unit'):
+                v = getattr(row, k, '')
+                if v and is_formula(v):
+                    setattr(row, k, mig(v))
 
     @staticmethod
     def _pick_name(label, existing):
@@ -654,12 +824,19 @@ class Project:
             # V3.9.1：列字母按「本分部实际列」分配——明细子目自己加的
             # 构件数量列只影响本表的 A/B/C 地址，其它分部不受影响。
             letters = column_letters(self.effective_columns(sec))
+            # V5.1：明细子目标记——这样的表每一格都能写公式
+            is_detail = bool(getattr(sec, 'is_detail', False))
             # V3.10：每一列都有字母（物理列顺序），全部进入引用上下文
             all_keys = [k for k in letters if letters[k]]
             # 标识列 + 工程量结果列不能写公式；其它列都能写
             other_keys = [k for k in all_keys
                           if k not in NON_CALC_COLUMNS
                           and k not in ('value', 'formula')]
+            # V5.1：明细子目里标识列（清单编号 / 项目名称 / 计量单位）
+            # 也允许写公式——但必须显式以 = 开头，否则「A2-001」「C30」
+            # 这类清单编号 / 型号串会被误判成公式（严格模式）。
+            if is_detail:
+                other_keys += [k for k in all_keys if k in STRICT_EQ_COLUMNS]
             # 标识列虽不能写公式，但格里的普通数字（如序号 1/2/3）
             # 要能被公式引用，所以照样灌进上下文
             plain_keys = [k for k in all_keys if k in NON_CALC_COLUMNS]
@@ -736,17 +913,51 @@ class Project:
                         values['%s%d' % (letters[k], rno)] = \
                             num if num is not None else 0.0
                     # 1) 计算公式列（结果写进行工程量）
-                    row.value, row.cleaned, row.error = self.engine.evaluate(
-                        row.formula, context=values, xj_callback=xj)
+                    # V5.1：没有计算公式不算错误。
+                    # 原来一律 evaluate('') → 报「空表达式」，整行被标红，
+                    # 还会把手填 / 导入进来的工程量清空——两个都是真 bug。
+                    src = str(row.formula or '')
+                    vtext = (str(getattr(row, 'value_text', '') or '')
+                             if is_detail else '')
+                    if vtext.strip():
+                        # 明细子目：工程量格自己写的内容优先——它是结果格，
+                        # 用户直接填进去的东西最权威；计算公式列的原文照样
+                        # 留在格子里不丢（冲突时在提示里说明）。
+                        is_f, ftext = cell_formula_text(vtext, addrs)
+                        if is_f:
+                            row.value, row.cleaned, row.error = self.engine.evaluate(
+                                ftext, context=values, xj_callback=xj)
+                        else:
+                            num = plain_cell_number(vtext)
+                            row.value = num
+                            row.cleaned = vtext
+                            row.error = None
+                        row.value_src = vtext
+                    elif src.strip():
+                        row.value, row.cleaned, row.error = self.engine.evaluate(
+                            src, context=values, xj_callback=xj)
+                        row.value_src = src
+                    else:
+                        # 没有公式：保留导入 / 粘贴进来的手填工程量；
+                        # 只有当这个值本来就是公式算出来的（value_src 有值）
+                        # 才清空——公式删了，结果也不该留着。
+                        if row.value_src:
+                            row.value = None
+                            row.value_src = ''
+                        row.cleaned = src
+                        row.error = None
                     v = row.value if row.value is not None else 0.0
                     if addr_v:
                         values[addr_v] = v
                     if addr_f:
                         values[addr_f] = v
-                    # 2) 备注列 / 自定义列里自己写的公式
+                    # 2) 备注列 / 自定义列 / 明细子目标识列里自己写的公式
                     for k in other_keys:
                         text = cell_source_text(row, k)
-                        is_formula, ftext = cell_formula_text(text, addrs)
+                        # V5.1：标识列走严格模式——只有显式以 = 开头才算公式，
+                        # 否则「A2-001」「C30」这类编号 / 型号串会被误判。
+                        is_formula, ftext = cell_formula_text(
+                            text, addrs, strict=(k in STRICT_EQ_COLUMNS))
                         if not is_formula:
                             row.cell_calc.pop(k, None)
                             # 普通数字格（如构件数量填 6）同样进入引用上下文，

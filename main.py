@@ -43,7 +43,7 @@ from ui_drawing import (encode_img, decode_img, capture_region, img_size,
 APP_NAME = "工程量计算书"
 # 本表内部复制/剪切的结构化剪贴板格式（多行整行复制 → 粘到任意位置插入行，不覆盖已有数据）
 CB_ROWS_MIME = 'application/x-calcbook-rows'
-APP_VER = "5.0"
+APP_VER = "5.1"
 FILE_EXT = '.gcls'          # 工程文件后缀（内容仍是 JSON，便于排查与迁移）
 # V3.7.3：表格最大行列数与 WPS 表格一致（1048576 行 × 16384 列）
 MAX_ROWS = 1048576
@@ -962,7 +962,16 @@ class LiveSyncDelegate(QStyledItemDelegate):
         # DisplayRole，无法单独存原文，所以由这里从模型取）。
         try:
             key = self.win.col_key(index.column())
-            if key not in ('formula', 'value') and self.win._col_is_formula_cell(key):
+            if key == 'value':
+                # V5.1：明细子目的工程量格可以直接写公式，
+                # 双击编辑要看到原文（格子里显示的是算出来的数值）。
+                rows = self.win.current_section.rows
+                if 0 <= index.row() < len(rows):
+                    src = cell_source_text(rows[index.row()], 'value')
+                    if src:
+                        editor.setText(src)
+                        return
+            elif key != 'formula' and self.win._col_is_formula_cell(key):
                 rows = self.win.current_section.rows
                 if 0 <= index.row() < len(rows):
                     src = cell_source_text(rows[index.row()], key)
@@ -2136,11 +2145,15 @@ class SummaryPanel(QFrame):
 
     @staticmethod
     def row_field(row, section, key):
-        """取一行在指定字段上的显示值（与单条件模式口径完全一致）。"""
+        """取一行在指定字段上的显示值（与单条件模式口径完全一致）。
+
+        V5.1：走统一显示口径 cell_display_text——明细子目里标识列写了
+        公式时取算出来的结果，而不是公式原文（否则分组会把「=1+1」
+        单独分成一组，而不是按算出来的值分组）。
+        """
         if key == 'section':
             return section.name or '（未命名分部）'
-        v = getattr(row, key, '')
-        text = str(v or '').strip()
+        text = str(cell_display_text(row, key) or '').strip()
         if text:
             return text
         return {'code': '（无编号）', 'name': '（未命名）',
@@ -3152,17 +3165,18 @@ class FindDialog(QDialog):
         return win.project.all_sections()
 
     def _texts(self, row, key):
-        """返回该行参与匹配的 (列key, 文本) 列表。"""
+        """返回该行参与匹配的 (列key, 文本) 列表。
+
+        V5.1：走统一显示口径——用户在格子里看到的是算出来的结果，
+        查找就按结果找，不会出现「明明显示 12 却搜不到」的情况。
+        """
         if key == 'all':
-            pairs = [('code', row.code), ('name', row.name), ('part', row.part),
-                     ('unit', row.unit), ('formula', row.formula), ('remark', row.remark)]
-            for k, v in (getattr(row, 'custom', None) or {}).items():
-                pairs.append((k, v))
-            return [(k, str(v or '')) for k, v in pairs]
-        val = getattr(row, key, None)
-        if val is None:
-            val = (getattr(row, 'custom', None) or {}).get(key, '')
-        return [(key, str(val or ''))]
+            pairs = ['code', 'name', 'part', 'unit', 'formula', 'remark']
+            out = [(k, str(cell_display_text(row, k) or '')) for k in pairs]
+            for k in (getattr(row, 'custom', None) or {}):
+                out.append((k, str(cell_display_text(row, k) or '')))
+            return out
+        return [(key, str(cell_display_text(row, key) or ''))]
 
     def _build(self):
         """按当前关键词 / 范围 / 字段重建命中列表。"""
@@ -3274,9 +3288,20 @@ class SymbolPicker(QDialog):
         lay.addLayout(row)
 
 
+# V5.1：快捷行内置常用函数（显示在「行高自适应」右边）
+# (按钮文字, 提示, 插入的模板)
+QUICK_FUNCTIONS = [
+    ('求和', '求和：SUM(区域)，如 SUM(E2:E9) 逐格相加', 'SUM('),
+    ('平均', '求平均：AVERAGE(区域)，如 AVERAGE(E2:E9)', 'AVERAGE('),
+    ('最大', '最大值：MAX(区域)，如 MAX(E2:E9)', 'MAX('),
+    ('最小', '最小值：MIN(区域)，如 MIN(E2:E9)', 'MIN('),
+    ('计数', '计数：COUNT(区域)，统计区域里有内容的格数', 'COUNT('),
+    ('中位', '中位数：MEDIAN(区域)', 'MEDIAN('),
+]
+
+
 # 函数面板：分组、显示名、插入模板、插入后光标回退字符数
-FUNCTION_GROUPS = [
-    # V3.7.4：常量组挪到面板最上方（π 在面板左上角，一眼能看到）
+FUNCTION_GROUPS = [    # V3.7.4：常量组挪到面板最上方（π 在面板左上角，一眼能看到）
     ('常量', [
         ('π', '圆周率', 'π', 0, 'π = 3.14159'),
     ]),
@@ -4687,6 +4712,22 @@ class MainWindow(QMainWindow):
             else:
                 b.clicked.connect(lambda checked=False, sl=slot: sl())
             qb.addWidget(b)
+        # —— V5.1：内置常用函数（放在「行高自适应」右边）——
+        sep = QLabel('│')
+        sep.setStyleSheet('color:#c3ccd8; font-size:8.5pt;')
+        qb.addWidget(sep)
+        for text, tip, tmpl in QUICK_FUNCTIONS:
+            fb = QPushButton(text)
+            fb.setObjectName('quickFunc')
+            fb.setFlat(True)
+            fb.setStyleSheet('QPushButton#quickFunc { border:1px solid #b9cfe3;'
+                             ' border-radius:2px; background:#eaf2fb; color:#1d4e79;'
+                             ' font-size:8.5pt; padding:0px 6px; }'
+                             'QPushButton#quickFunc:hover { background:#d5e6f7;'
+                             ' border-color:#7ba3cc; }')
+            fb.setToolTip('%s\n点击把函数模板插到光标处' % tip)
+            fb.clicked.connect(lambda checked=False, t=tmpl: self.insert_quick_function(t))
+            qb.addWidget(fb)
         qb.addStretch(1)
         # 分类汇总改成弹窗后，这里不再有“展开汇总”按钮
         self.btn_sum_open = QPushButton('汇总 ▶')
@@ -5424,7 +5465,11 @@ class MainWindow(QMainWindow):
         <li><b>单位与小数位</b>：单位列是下拉框（可滚动选择，也可直接输入自定义单位），内置 m、m2、m3、kg、t、个、块、套、处、台、组、根、樘、座、件、项、台班、延长米、千块等。工程量小数位按单位自动决定：m / m2 / m3 / kg 保留 2 位，t 保留 3 位，个 / 块 / 套 / 处 / 台 / 组 取整，其他单位默认 3 位；表格、打印、Excel 导出口径一致。</li>
         <li><b>复制 / 剪切 / 粘贴</b>：单击选中即可 Ctrl+C 复制（不必进编辑态），双击 / F2 才编辑。框选区域 Ctrl+C 复制为 TSV，可直接粘到 WPS / Excel；<b>复制 / 粘贴按表头当前显示顺序读写，拖动列换位后也不会错列</b>。整行（可多选）复制 / 剪切后，Ctrl+V 粘到任意位置会<b>插入行、原有数据顺延，不覆盖</b>；只框选部分单元格再剪切时，<b>仅清空这些单元格，不删除整行</b>；右键「粘贴」同时支持 WPS 表格、外部文件文本和本表复制 / 剪切的数据（含字体、颜色、对齐）；所有操作可 Ctrl+Z 撤销。在最后一行按<b>回车</b>自动追加新行；粘贴超出末尾也会自动加行。</li>
         <li><b>清除内容 / 删除</b>：选中单元格（可多选）后按 <b>Delete</b> 或右键「清除单元格内容」，只清空内容、保留行列结构，可撤销；整行 / 整列选中时按 Delete 才删除整行 / 整列，结构删除也保留在专门的右键菜单里。</li>
-        <li><b>右键菜单</b>：单元格右键可插入行、<b>插入合计行（V3.7.9）</b>、<b>在此行打断分部</b>、清除内容、设置 / 清除打印区域、调整列宽行高、标记为不计、单元格对齐 / 字体 / 转半角；行号右键可插入 / 删除行、<b>插入合计行（V3.7.9）</b>、<b>打断分部</b>、整行上色、本行对齐、冻结至本行；表头右键可添加 / 删除 / 重命名列（<b>V3.7.9 普通分部里改名可选「仅本分部」或「整个项目」</b>——明细表可以单独给列起名）、整列着色、整列对齐、冻结至本列；左上角角标右键可复制 / 粘贴 / 清除内容、删除全部数据、行列宽高开关、全表对齐、全选、取消冻结。</li>
+        <li><b>右键菜单</b>：单元格右键可插入行、<b>插入合计行（汇总到当前行，V5.1 改）</b>、<b>在此行打断分部</b>、清除内容、设置 / 清除打印区域、调整列宽行高、标记为不计、单元格对齐 / 字体 / 转半角；行号右键可插入 / 删除行、<b>插入合计行（汇总到当前行）</b>、<b>打断分部</b>、整行上色、本行对齐、冻结至本行；表头右键可添加 / 删除 / 重命名列（<b>V3.7.9 普通分部里改名可选「仅本分部」或「整个项目」</b>——明细表可以单独给列起名）、整列着色、整列对齐、冻结至本列；左上角角标右键可复制 / 粘贴 / 清除内容、删除全部数据、行列宽高开关、全表对齐、全选、取消冻结。</li>
+        <li><b>明细子目每一格都能写公式（V5.1 新增）</b>：导航栏右键「插入明细子目」建出来的表，<b>清单编号 / 项目名称 / 计量单位 / 工程量 / 备注 / 自定义列，每一个格子都能写公式</b>（=1+1、=SUM(E2:E9) 之类），算出来的结果显示在格子里。清单编号这三列走<b>严格模式</b>：必须显式以 <code>=</code> 开头才算公式，所以 <code>A2-001</code>、<code>C30</code>、<code>M10砂浆</code> 这类编号 / 型号串<b>不会被误判</b>。工程量格可以直接写公式，也可以填数字；<b>没有计算公式的行不再报「空表达式」</b>，导入 / 粘贴进来的工程量也不会被清空。</li>
+        <li><b>自由插入列（V5.1 新增）</b>：表头右键「<b>在左侧添加列 / 在右侧添加列</b>」——<b>新列真的插到你点的那个位置</b>（以前不管点哪儿，一律插到「工程量」后面）。只作用于当前这张表，其它计算书 / 明细表不受影响。<b>插列 / 删列后公式里的单元格地址自动跟着改</b>（在中间插一列，右边列的字母平移，<code>=E1*2</code> 自动改成 <code>=F1*2</code>），计算结果不变；引用了被删列的公式会变成 <code>#REF!</code> 并标红，不会悄悄指向隔壁的列算错数。</li>
+        <li><b>合计行插到当前行（V5.1 改）</b>：以前「插入合计行」一律加在表格最后一行，现在<b>插在当前行（或选中区）的下面</b>，汇总「自上一个合计行（或表首）以来到当前行为止」的普通行（不计行不参与）；插几个合计行就分几段，各段各自小计。合计行不参与上级 XJ() 汇总与分类汇总，不会重复计数。</li>
+        <li><b>快捷行内置常用函数（V5.1 新增）</b>：表格上方的快捷操作行里，「<b>行高自适应</b>」右边新增一排内置函数按钮——<b>求和 / 平均 / 最大 / 最小 / 计数 / 中位</b>。点一下就把函数模板插到光标处（光标停在括号里，直接填区域即可）；没选中可写公式的格子时，会自动落到当前行的「计算公式」列，不会点了没反应。</li>
         <li><b>填充颜色</b>：选中单元格或整行 / 整列后，点「格式」组「填充颜色」，选颜色和应用范围（整行 / 整列 / 仅选中单元格）。优先级为 单元格 &gt; 整行 &gt; 整列；「清除填充」按当前选择自动判断范围。颜色会带到打印、预览和 Excel。</li>
         <li><b>列宽 / 行高</b>：<b>默认自适应</b>——列宽按内容计算并铺满窗口，行高按内容撑高（长公式 / 长备注自动换行），无需手点。手动拖过列宽后自动列宽会关闭，可在左上角角标右键重新勾选「自动列宽 / 自动行高」恢复；把鼠标移到两列（或两行）表头之间的分隔线上<b>双击</b>可只自适应该列 / 该行。</li>
         <li><b>冻结窗格</b>：右键行号「冻结至本行」/ 列头「冻结至本列」，可同时冻结行列；<b>滚动时冻结线以上 / 以左的部分始终固定显示，以下 / 以右的部分随鼠标滚动</b>（V3.7.4 修复：以前编辑过单元格后冻结区会消失不再显示）；冻结区右键也能弹出单元格菜单，双击冻结区单元格仍可编辑；左上角右键「取消全部冻结」。设置随工程保存。</li>
@@ -5441,7 +5486,8 @@ class MainWindow(QMainWindow):
         <li><b>基本运算</b>：+ - * / 与 × ÷ 均可，幂用 ^，如 <code>2^3</code>、<code>4×9.6×0.1</code>；支持上标 ² ³ 直接当乘方，如 <code>3³=27</code>。</li>
         <li><b>注释</b>：公式中的汉字、<code>[方括号]</code>、<code>{花括号}</code>内容自动忽略，如 <code>4×9.6[柱基预埋]</code> 只计算 4×9.6；方括号常用于写备注。</li>
         <li><b>常量</b>：@加名称，如 <code>@层高=3.6</code>。左下常量框为「常量代码 / 值 / 说明」三列，双击即可修改，不写 @ 会自动补上。常量全部自定义；需要钢筋单重时点「▾」→「插入常用钢筋单重（14 条模板）」，插入后可随意改删。公式里写 <code>@层高×4</code>、<code>@Φ8×12</code> 即可参与计算；引用未定义的常量，该行红色提示“未定义的常量：@xxx”。</li>
-        <li><b>函数</b>：ceil 向上取整、floor 向下取整、sqr 平方、<b>cube 立方（V3.7.4 取代幂运算 power，幂可直接写 2^3）</b>、sqrt 开平方、round 四舍五入、<b>π 圆周率（在面板「常量」组，V3.7.4 起位于面板最上方）</b>、radians 角度转弧度、du 弧度转角度、abs 绝对值、max、min、sum、<b>avg 平均值</b>、sin、cos、tan。点「插入函数」弹出函数面板，点函数名即插入 <code>函数名()</code>，光标停在括号内，每个函数都有写法提示。</li>
+        <li><b>函数</b>：ceil 向上取整、floor 向下取整、sqr 平方、<b>cube 立方（V3.7.4 取代幂运算 power，幂可直接写 2^3）</b>、sqrt 开平方、round 四舍五入、<b>π 圆周率（在面板「常量」组，V3.7.4 起位于面板最上方）</b>、radians 角度转弧度、du 弧度转角度、abs 绝对值、max、min、sum、<b>avg 平均值</b>、sin、cos、tan。点「插入函数」弹出函数面板，点函数名即插入 <code>函数名()</code>，光标停在括号内，每个函数都有写法提示。<b>快捷行上还有一排内置常用函数</b>（V5.1，在「行高自适应」右边）：求和 / 平均 / 最大 / 最小 / 计数 / 中位，点一下直接插模板。</li>
+        <li><b>区间聚合函数（V5.1 新增）</b>：<code>SUM</code> / <code>AVERAGE</code>(<code>AVG</code>) / <code>MAX</code> / <code>MIN</code> / <code>COUNT</code> / <code>MEDIAN</code> / <code>STDEV</code> 全部支持<b>矩形区域</b>——<code>=SUM(E2:E9)</code>、<code>=AVERAGE(E2:E9)</code>、<code>=MAX(E2:E9)</code>（以前只有 SUM 能写区域，求平均根本没法写）。平均值<b>跳过空白格</b>，和 WPS 一致。</li>
         <li><b>台体快捷公式（V3.7.3）</b>：「插入函数」面板新增<b>台体公式</b>分组——四棱台 frustum4(下底长,下底宽,上底长,上底宽,高)、三棱台 frustum3(下三边,上三边,高)、圆台 frustum_c(下口半径,上口半径,高)、空心圆台 frustum_ring(外下,外上,内下,内上,高)。插入的模板自带 <code>[中文说明]</code> 注释（不参与计算），按位替换示例数字即可，参数含义一眼可见。</li>
         <li><b>括号快捷键</b>：F4 公式前插入 <code>()</code>、F5 插入点插入 <code>()</code>、F6 插入点插入 <code>[]</code>、F7 末尾追加 <code>[]</code>；在单元格里直接打字时也生效。</li>
         <li><b>特殊写法</b>：度分秒如 34°56′30″ 可直接计算；<code>√9=3</code>、<code>√(3+4)</code>、<code>2×√9</code> 均可；写在公式开头的钢筋规格（如 <code>Φ8@200 4×5</code>=20）不参与计算，旧写法 Φ² / Φ³ / Φ⁴ 仍兼容。<b>钢筋等级符号</b>请点「特殊符号」：面板里用 <b>TssdEng（探索者）字体的国标制图符号</b>（一级 HPB300 / 二级 HRB335 / 三级 HRB400 / 四级 HRB500），点击即插入公式；这些符号需 TssdEng 字体显示（软件已随包附带），本机没有该字体时该组会自动隐藏。</li>
@@ -5617,9 +5663,27 @@ class MainWindow(QMainWindow):
         """所有有地址的列 key（含标识列——它们能被引用，但不能写公式）。"""
         return set(k for k, v in self.calc_letters().items() if v)
 
+    def _is_detail_section(self, sec=None):
+        """该分部是不是「明细子目」（V5.1：明细表每一格都能写公式）。"""
+        if sec is None:
+            sec = getattr(self, 'current_section', None)
+        return bool(getattr(sec, 'is_detail', False))
+
     def _col_is_formula_cell(self, key):
-        """该列能否写公式（工程量结果列与标识列都不行，其余列可以）。"""
-        if not key or key == 'value' or key in NON_CALC_COLUMNS:
+        """该列能否写公式。
+
+        普通分部：工程量结果列与标识列（清单编号 / 项目名称 / 计量单位）
+        都不行，其余列（计算公式 / 备注 / 自定义列）可以。
+
+        V5.1 明细子目：每一格都能写公式——标识列与工程量列都放开。
+        标识列另走「严格模式」：必须显式以 = 开头才算公式，
+        「A2-001」「C30」这类编号 / 型号串不会被误判。
+        """
+        if not key:
+            return False
+        if self._is_detail_section():
+            return key in self.calc_keys()
+        if key == 'value' or key in NON_CALC_COLUMNS:
             return False
         return key in self.calc_keys()
 
@@ -5707,6 +5771,14 @@ class MainWindow(QMainWindow):
                         if row.error and key in ('formula', 'value'):
                             it.setForeground(QColor('C00000'))
                             it.setToolTip(row.error)
+                        # V5.1：明细子目里工程量格另有内容时，计算公式不生效，
+                        # 提示里说清楚（别让用户以为公式没算）
+                        if key == 'formula' and \
+                                str(getattr(row, 'value_text', '') or '').strip():
+                            it.setToolTip('本行「工程量」格另有内容（%s），'
+                                          '工程量以工程量格为准；清空工程量格后'
+                                          '本公式才会生效。'
+                                          % str(getattr(row, 'value_text', '')))
                         self._apply_item_font(it, row, key)
                         self._apply_item_align(it, row, key)
                         # V3.7.9：合计行 名称/工程量 加粗显示
@@ -5871,6 +5943,16 @@ class MainWindow(QMainWindow):
         key = self.col_key(col)
         text = item.text()
         if key == 'value':
+            # V5.1：普通分部的工程量是结果列（不可直接编辑）；
+            # 明细子目的工程量格可以直接写公式或数字。
+            if not self._is_detail_section():
+                return
+            self.begin_edit('编辑工程量')
+            row.value_text = text
+            self.commit_edit()
+            self.project.recalc()
+            self._update_value_cells()
+            self._dirty = True
             return
         if key == 'formula':
             # 公式是边打字边写进模型的：改动前快照在 on_cell_editor_text 里已记下
@@ -6131,7 +6213,8 @@ class MainWindow(QMainWindow):
         else:
             self.formula_help.setReadOnly(True)
             self.formula_help.setStyleSheet('background:#f7f7f7; color:#888;')
-            self.formula_help.setPlaceholderText('请选中「计算公式」「备注」或自定义列的单元格，公式将在此同步显示并着色')
+            self.formula_help.setPlaceholderText('请选中「计算公式」「备注」或自定义列的单元格，公式将在此同步显示并着色'
+                                                 '（明细子目里每一格都能写公式）')
             self.formula_help.setTextSilent('')
             self._formula_row = None
             self._formula_col = None
@@ -6205,6 +6288,9 @@ class MainWindow(QMainWindow):
         row = self.current_section.rows[row_i]
         if key == 'formula':
             row.formula = text
+        elif key == 'value':
+            # V5.1：明细子目的工程量格自己写公式 / 数字，原文存 value_text
+            row.value_text = text
         elif hasattr(row, key):
             setattr(row, key, text)
         else:
@@ -6267,7 +6353,9 @@ class MainWindow(QMainWindow):
                     it = self.table.item(r, c)
                     if it is not None:
                         self._loading = True
-                        it.setText(fmt_num(row_obj.value, prec))
+                        # V5.1：明细子目的工程量格算不出来时显示原文，
+                        # 免得用户以为格子里什么都没写。
+                        it.setText(self.cell_text_for(row_obj, 'value'))
                         it.setForeground(QColor('C00000') if row_obj.error else QColor('000000'))
                         self._loading = False
                     continue
@@ -6826,6 +6914,8 @@ class MainWindow(QMainWindow):
         new.col_titles = dict(getattr(sec, 'col_titles', {}) or {})  # V3.7.9 列名覆盖
         # V3.9.1：分部自己的附加列（构件数量）跟着节点一起复制
         new.extra_columns = [dict(c) for c in (getattr(sec, 'extra_columns', None) or [])]
+        # V5.1：明细子目标记跟着复制（明细表每格都能写公式）
+        new.is_detail = bool(getattr(sec, 'is_detail', False))
         new.rows = []
         for r in getattr(sec, 'rows', []) or []:
             nr = Row.from_dict(r.to_dict())
@@ -7222,7 +7312,7 @@ class MainWindow(QMainWindow):
         # V3.7.6：注释标签入口移到单元格右键（原工具栏按钮取消）
         menu.addAction('注释标签（插入备注标记）', self.insert_annotation_label)
         menu.addAction('标记为不计', self.toggle_no_count)
-        menu.addAction('插入合计行（自动汇总本分部）', self.insert_total_row)
+        menu.addAction('插入合计行（汇总到当前行）', self.insert_total_row)
         menu.addSeparator()
         menu.addAction('设置打印区域（仅打印选中部分）', self.set_print_area)
         menu.addAction('清除打印区域（恢复打印全部）', self.clear_print_area)
@@ -7240,7 +7330,7 @@ class MainWindow(QMainWindow):
         menu.addAction('在上方插入行', self.insert_row_above)
         menu.addAction('在下方插入行', self.insert_row_below)
         menu.addAction('在末尾追加行', self.append_rows_at_end)
-        menu.addAction('插入合计行（自动汇总本分部）', self.insert_total_row)
+        menu.addAction('插入合计行（汇总到当前行）', self.insert_total_row)
         menu.addAction('在此行打断分部（本行起归新分部）', self.split_section_at_row)
         menu.addSeparator()
         menu.addAction('删除本行', self.delete_rows)
@@ -7819,12 +7909,50 @@ class MainWindow(QMainWindow):
         self._dirty = True
         self.status.showMessage('已将「%s」列 %d 个单元格转为半角（Ctrl+Z 可撤销）' % (cd['title'], n), 5000)
 
-    def _add_local_columns(self, n, name):
+    def _visual_col_order(self):
+        """按表头当前的视觉顺序返回本表列 key 列表。
+
+        V5.1：用户在表头拖动过列时，视觉顺序与模型顺序可能不同；
+        插入新列要以「用户看到的位置」为准，所以先取视觉顺序。
+        """
+        cols = self._cols()
+        hh = self.table.horizontalHeader()
+        out = []
+        for vis in range(hh.count()):
+            lg = hh.logicalIndex(vis)
+            if 0 <= lg < len(cols):
+                out.append(str(cols[lg].get('key', '')))
+        return out
+
+    def _visual_index_of(self, logical):
+        """逻辑列号 → 表头上的视觉位置（拖过列时两者不一致）。"""
+        try:
+            hh = self.table.horizontalHeader()
+            if 0 <= logical < hh.count():
+                return hh.visualIndex(logical)
+        except Exception:
+            pass
+        return int(logical or 0)
+
+    def _sync_visual_order(self):
+        """让表头的视觉顺序与模型列序一致（插入 / 删除列后调用）。"""
+        try:
+            hh = self.table.horizontalHeader()
+            for i in range(hh.count()):
+                if hh.logicalIndex(i) != i:
+                    hh.moveSection(hh.visualIndex(i), i)
+        except Exception:
+            pass
+
+    def _add_local_columns(self, n, name, visual=None):
         """V3.9.3：把新列加到「当前计算书/明细表」自己身上。
 
         老逻辑写 project.columns → 同一单项工程下所有表都跟着加列，
         与用户「只加到当前表」的要求不符。新逻辑写当前分部的
         extra_columns（随工程保存、复制节点带走、只参与本表运算）。
+
+        V5.1：visual 不为空时，新列插到表头的第 visual 个位置
+        （明细子目自由插入列）；为空则沿用老规矩（附加列插在「工程量」后）。
         返回新列的列定义列表（供对话框即时刷新列表用），失败返回 None。
         """
         sec = getattr(self, 'current_section', None)
@@ -7835,6 +7963,14 @@ class MainWindow(QMainWindow):
             sec.extra_columns = []
         used = set(str(c.get('title', '')).strip() for c in self._cols())
         made = []
+        # V5.1：本表已有自定义列序 → 新列按用户看到的位置插进去；
+        # 没有就先按当前视觉顺序把列序固定下来。
+        order = list(getattr(sec, 'col_order', None) or [])
+        idx = None
+        if visual is not None:
+            if not order:
+                order = self._visual_col_order()
+            idx = max(0, min(int(visual), len(order)))
         for i in range(n):
             key = 'c_' + uuid.uuid4().hex[:8]
             base = name if n == 1 else '%s%d' % (name, i + 1)
@@ -7847,6 +7983,15 @@ class MainWindow(QMainWindow):
                   'builtin': False, 'align': 'center'}
             sec.extra_columns.append(cd)
             made.append(cd)
+            if idx is not None:
+                order.insert(idx, key)
+                idx += 1
+        if idx is not None:
+            sec.col_order = order
+        elif order:                     # 本表已有列序 → 新列追加到末尾
+            for cd in made:
+                order.append(cd['key'])
+            sec.col_order = order
         return made
 
     def add_column(self, index):
@@ -7864,11 +8009,18 @@ class MainWindow(QMainWindow):
             return
         name = name.strip()
         self.push_undo('添加列')
-        made = self._add_local_columns(n, name)
+        sec = self.current_section
+        old_letters = column_letters(self._cols())
+        # V5.1：按用户指定的位置插入（表头右键「在左侧 / 右侧添加列」）
+        vis = self._visual_index_of(index)
+        made = self._add_local_columns(n, name, visual=vis)
         if not made:
             return
+        # 列位置变了 → 本分部公式里的单元格地址要跟着改
+        self.project.remap_section_letters(sec, old_letters)
         self.project.recalc()
         self.refresh_table()
+        self._sync_visual_order()
         self._dirty = True
         tip = '已在本表「%s」添加 %d 列（其它计算书 / 明细表不受影响）' % (
             getattr(self.current_section, 'name', ''), n) if n > 1 else \
@@ -7940,29 +8092,58 @@ class MainWindow(QMainWindow):
                                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
         key = cd['key']
+        sec = self.current_section
+        old_letters = column_letters(self._cols())
         self.push_undo('删除列')
-        for row in self.current_section.rows:   # 只清本表数据
+        for row in sec.rows:   # 只清本表数据
             row.custom.pop(key, None)
-        self.current_section.extra_columns.remove(cd)
+        sec.extra_columns.remove(cd)
+        # V5.1：列序里去掉这一列
+        order = list(getattr(sec, 'col_order', None) or [])
+        if key in order:
+            order.remove(key)
+            sec.col_order = order
+        # 列位置变了 → 公式里的地址要跟着改（被删列的旧地址变成 #REF!）
+        self.project.remap_section_letters(sec, old_letters, removed=(key,))
         self.project.recalc()
         self.refresh_table()
+        self._sync_visual_order()
         self._dirty = True
 
     def insert_total_row(self, *args):
-        """V3.7.9：在本分部末尾插入合计行——工程量自动汇总自上一个
-        合计行（或分部开头）以来的普通行；合计行不参与上级 XJ() 与
-        报表分类汇总，避免重复计数。"""
+        """插入合计行：在当前行（或选中区）的下面插一行小计。
+
+        V3.7.9：原来一律插到本分部末尾，用户要的是「插到当前行」。
+        V5.1：改成插在当前行下面——汇总自上一个合计行（或分部开头）
+        以来到当前行为止的普通行（不计行不参与，合计行本身也不重复计）。
+        """
         sec = self.current_section
+        # 位置：选中了多行就插在最后一行下面，否则插在当前行下面
+        sel = self.table.selectionModel().selectedRows()
+        if sel:
+            idx = max(r.row() for r in sel) + 1
+        else:
+            cur = self.table.currentRow()
+            idx = (cur + 1) if cur >= 0 else len(sec.rows)
+        idx = max(0, min(idx, len(sec.rows)))
         self.push_undo('插入合计行')
         r = Row()
         r.total_row = True
         r.name = '合计'
-        sec.rows.append(r)
+        # 单位跟着上一行，合计行的工程量小数位才和被汇总的行一致
+        if idx > 0:
+            r.unit = getattr(sec.rows[idx - 1], 'unit', '') or ''
+        sec.rows.insert(idx, r)
         self.project.recalc()
         self.refresh_table()
+        try:
+            self.table.setCurrentCell(idx, 0)
+        except Exception:
+            pass
         self._dirty = True
-        self.status.showMessage('已在「%s」末尾插入合计行（工程量自动汇总，'
-                                '可用 Ctrl+Z 撤销）' % sec.name, 4000)
+        self.status.showMessage(
+            '已在第 %d 行插入合计行（汇总本段工程量，可用 Ctrl+Z 撤销）'
+            % (idx + 1), 4000)
 
     def toggle_no_count(self):
         sel = self.table.selectionModel().selectedRows()
@@ -9100,12 +9281,21 @@ class MainWindow(QMainWindow):
                                     QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 return
             key = cd['key']
-            for row in self.current_section.rows:   # 只清本表数据，其它表不受影响
+            sec = self.current_section
+            old_letters = column_letters(self._cols())
+            for row in sec.rows:   # 只清本表数据，其它表不受影响
                 row.custom.pop(key, None)
-            self.current_section.extra_columns.remove(cd)
+            sec.extra_columns.remove(cd)
+            # V5.1：列序与公式地址跟着改
+            order = list(getattr(sec, 'col_order', None) or [])
+            if key in order:
+                order.remove(key)
+                sec.col_order = order
+            self.project.remap_section_letters(sec, old_letters, removed=(key,))
             lst.takeItem(lst.row(it))
             self.project.recalc()
             self.refresh_table()
+            self._sync_visual_order()
             self._dirty = True
         btn_del.clicked.connect(del_col)
 
@@ -9955,6 +10145,35 @@ class MainWindow(QMainWindow):
         """插入函数模板（如 sqrt()），back=插入后光标回退字符数。"""
         self._insert_formula_text(text, back)
 
+    def insert_quick_function(self, tmpl):
+        """快捷行上的内置函数按钮：把函数模板插到光标处。
+
+        没有正在编辑的格时，落到当前行的可写公式格（默认「计算公式」列；
+        明细子目里每一格都能写公式）——总比点了没反应强。
+        """
+        ed = getattr(self, '_cell_editor', None)
+        if ed is not None and ed.isVisible():
+            self.insert_function(tmpl)
+            return
+        row = self.table.currentRow()
+        if row < 0:
+            row = 0
+        target = -1
+        cur = self.table.currentColumn()
+        if cur >= 0 and self._col_is_formula_cell(self.col_key(cur)):
+            target = cur
+        else:
+            for j, cd in enumerate(self._cols()):
+                if self._col_is_formula_cell(str(cd.get('key', ''))):
+                    target = j
+                    break
+        if target >= 0:
+            self.table.setCurrentCell(row, target)
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        self.insert_function(tmpl)
+
     def _insert_formula_text(self, text, back=0):
         """按优先级插入文本：正在编辑的表格单元格 → 公式辅助框 → 当前单元格末尾。"""
         # 1) 表格里正在编辑的公式单元格
@@ -9981,7 +10200,10 @@ class MainWindow(QMainWindow):
         if row < 0 or col < 0:
             return
         item = self.table.item(row, col)
-        if item is None or self.col_key(col) in ('value', 'no_count'):
+        k = self.col_key(col)
+        # V5.1：明细子目的工程量格也能直接写公式
+        if item is None or k == 'no_count' or (k == 'value'
+                                               and not self._is_detail_section()):
             return
         item.setText((item.text() or '') + text)
         self.table.setCurrentCell(row, col)
@@ -10454,6 +10676,7 @@ class MainWindow(QMainWindow):
         name = self.project._pick_name('明细', used)
         self.push_undo('插入明细子目')
         new = Section(name, sec)
+        new.is_detail = True          # V5.1：明细子目每一格都能写公式
         self._apply_default_rows(new)
         # V3.9.1：新建明细子目自动带一列「构件数量」——只加到这个分部，
         # 项目默认 9 列不变，已有分部也不受影响。

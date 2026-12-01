@@ -168,11 +168,71 @@ def _log(x, base=None):
     return math.log(x, base)
 
 
+def _flatten(args):
+    """把「多个参数」或「一个列表参数」统一拍平成数值列表。
+
+    V5.1：区间聚合函数（AVG/MAX/MIN/COUNT…）吃的是一整个区间，
+    求值时以列表形式传进来，需要先拍平再算。
+    """
+    out = []
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            out.extend(a)
+        else:
+            out.append(a)
+    return out
+
+
+def _sum(*args):
+    """求和：sum(1,2,3) = 6；sum(E1:E3) 区间求和。"""
+    return sum(_flatten(args))
+
+
 def _avg(*args):
-    """求平均值：avg(1,2,3) = 2；无参数时返回 0。"""
-    if not args:
+    """求平均值：avg(1,2,3) = 2；avg(E1:E3) 区间平均（只算有内容的格）。"""
+    vals = _flatten(args)
+    if not vals:
         return 0
-    return sum(args) / len(args)
+    return sum(vals) / len(vals)
+
+
+def _max(*args):
+    """最大值：max(1,2,3) = 3；max(E1:E3) 区间最大。"""
+    vals = _flatten(args)
+    return max(vals) if vals else 0
+
+
+def _min(*args):
+    """最小值：min(1,2,3) = 1；min(E1:E3) 区间最小。"""
+    vals = _flatten(args)
+    return min(vals) if vals else 0
+
+
+def _count(*args):
+    """计数：count(1,2,3) = 3；count(E1:E3) 统计区间里有内容的格数。"""
+    return len(_flatten(args))
+
+
+def _median(*args):
+    """中位数：median(1,3,2) = 2（偶数个取中间两数平均）。"""
+    vals = sorted(_flatten(args))
+    n = len(vals)
+    if not n:
+        return 0
+    mid = n // 2
+    if n % 2:
+        return float(vals[mid])
+    return (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _stdev(*args):
+    """标准差：stdev(2,4,4,4,5,5,7,9) = 2.13809（总体标准差）。"""
+    vals = _flatten(args)
+    n = len(vals)
+    if n < 2:
+        return 0
+    mean = sum(vals) / n
+    return math.sqrt(sum((v - mean) ** 2 for v in vals) / n)
 
 
 # ---------------- 台体体积（V3.7.3） ----------------
@@ -232,13 +292,19 @@ FUNCTIONS = {
     'log': _log,
     'du': math.degrees,
     'abs': abs,
-    'max': max,
-    'min': min,
+    'max': _max,
+    'min': _min,
     'sin': math.sin,
     'cos': math.cos,
     'tan': math.tan,
-    'sum': sum,
+    # V5.1：求和 / 求平均等聚合函数改成自实现——既能吃多个参数，
+    # 也能吃一个「区间列表」（区间由 clean() 展开成 __RNG__n 占位符）。
+    'sum': _sum,
     'avg': _avg,
+    'average': _avg,
+    'count': _count,
+    'median': _median,
+    'stdev': _stdev,
     # V3.7.3 台体公式
     'frustum4': _frustum4,
     'frustum3': _frustum3,
@@ -268,10 +334,12 @@ class FormulaError(Exception):
 class Evaluator(ast.NodeVisitor):
     """ast 白名单求值器，杜绝任意代码执行。"""
 
-    def __init__(self, variables, xj_callback, functions):
+    def __init__(self, variables, xj_callback, functions, ranges=None):
         self.vars = variables
         self.xj = xj_callback
         self.funcs = functions
+        # V5.1：区间占位符 __RNG__n -> 该区间的地址列表（求值时换成数值列表）
+        self.ranges = ranges or {}
 
     def visit_Expression(self, node):
         return self.visit(node.body)
@@ -293,6 +361,10 @@ class Evaluator(ast.NodeVisitor):
         if node.id in self.funcs:
             return self.funcs[node.id]
         raise FormulaError(f"未定义的名称: {node.id}")
+
+    def visit_List(self, node):
+        """V5.1：区间展开成的数值列表 [1.0, 2.0]。"""
+        return [self.visit(e) for e in node.elts]
 
     def visit_BinOp(self, node):
         op = _BINOPS.get(type(node.op))
@@ -341,6 +413,8 @@ class FormulaEngine:
         # None = 旧版模式：只把 A<行号> 当作引用（V3.7.9 行为）。
         self.ref_addrs = None
         self.ref_cols = set()
+        # V5.1：本轮区间占位符 {'__RNG__0': ['E1','E2',…]}（clean() 填）
+        self.ranges = {}
 
     def set_constants(self, constants):
         self.constants = dict(constants or {})
@@ -356,6 +430,7 @@ class FormulaEngine:
     def clean(self, expr: str) -> str:
         """返回清理后可直接求值的表达式（用于展示与调试）。"""
         self._missing = []      # 公式里引用、但常量表里没有的名字
+        self.ranges = {}        # V5.1：本轮区间占位符（每轮重置，不串味）
         s = to_halfwidth(str(expr))
         # V3.9：允许像 Excel 那样以 = 开头（=4*5、＝4×5 都行）
         if s.startswith('='):
@@ -374,14 +449,20 @@ class FormulaEngine:
                 n = n * 26 + (ord(ch) - 64)
             return n
 
-        def _expand_sum(m):
-            c1, r1 = m.group(1).upper(), int(m.group(2))
-            c2, r2 = m.group(3).upper(), int(m.group(4))
+        # V5.1：区间展开不再只服务 SUM。
+        # 以前只有 SUM(A1:A10) 会被展开成 (A1+A2+…+A10)，
+        # 于是 AVG(E1:E3)/MAX(E1:E3)/MIN(...) 一律「公式语法错误」——
+        # 用户要的「求平均」根本没法写。现在区间先展开成
+        # __RNG__n 占位符，求值时再把这一串地址的取值喂进去，
+        # 这样 SUM/AVG/MAX/MIN/COUNT/MEDIAN 都能吃区间。
+        rng_cells = []          # 区间占位符序号 -> 地址列表
+
+        def _range_cells(c1, r1, c2, r2):
+            """把 A1:B3 这样的矩形区间展开成有序的地址列表。"""
             a, b = (r1, r2) if r1 <= r2 else (r2, r1)
             ci1, ci2 = _col_no(c1), _col_no(c2)
             if ci1 > ci2:
                 ci1, ci2 = ci2, ci1
-            # V3.9.1：支持跨列矩形区间（点选引用时 Shift+点击会生成 SUM(B2:D5)）
             cells = []
             for ci in range(ci1, ci2 + 1):
                 col = ''
@@ -395,10 +476,23 @@ class FormulaEngine:
                         break
                 if len(cells) >= 2000:
                     break
-            return '(' + '+'.join(cells) + ')' if cells else m.group(0)
+            return cells
 
-        s = re.sub(r'(?i)\bSUM\s*\(\s*([A-Za-z]{1,2})(\d{1,7})\s*:\s*'
-                   r'([A-Za-z]{1,2})(\d{1,7})\s*\)', _expand_sum, s)
+        def _expand_range(m):
+            """FUNC(A1:B3) -> FUNC(__RNG__0)；SUM 之外的函数也能吃区间。"""
+            fn = m.group('fn')
+            cells = _range_cells(m.group('c1').upper(), int(m.group('r1')),
+                                 m.group('c2').upper(), int(m.group('r2')))
+            idx = len(rng_cells)
+            rng_cells.append(cells)
+            return '%s(__RNG__%d)' % (fn, idx)
+
+        # SUM(A1:B3) / AVG(A1:B3) / MAX(...) / MIN(...) / COUNT(...) / MEDIAN(...)
+        s = re.sub(
+            r'(?i)\b(?P<fn>sum|avg|average|max|min|count|median|stdev)\s*\(\s*'
+            r'(?P<c1>[A-Za-z]{1,2})(?P<r1>\d{1,7})\s*:\s*'
+            r'(?P<c2>[A-Za-z]{1,2})(?P<r2>\d{1,7})\s*\)',
+            _expand_range, s)
 
         def _hold_ref(m):
             letter, num = m.group(1).upper(), m.group(2)
@@ -412,6 +506,15 @@ class FormulaEngine:
             return '\x01%d\x01' % (len(refs) - 1)
 
         s = CELL_REF_RE.sub(_hold_ref, s)
+        # 区间占位符登记到 self.ranges：只保留本表真实存在的地址
+        # （超出表格范围的格当作空，不参与平均/最值）。
+        if rng_cells:
+            ranges = {}
+            for idx, cells in enumerate(rng_cells):
+                if self.ref_addrs is not None:
+                    cells = [c for c in cells if c in self.ref_addrs]
+                ranges['__RNG__%d' % idx] = cells
+            self.ranges = ranges
         # V3.6.1：TssdEng 字体的标准钢筋等级符号（私用区 U+E000 等）统一按 Φ 处理，
         # 这样「<三级钢符号>8@200 4×5」这类规格说明照常被剥离，不参与计算。
         s = re.sub('[\ue000-\ue00e\ue530-\ue53d]', 'Φ', s)
@@ -501,7 +604,28 @@ class FormulaEngine:
             if self._missing and not any(k in context for k in self._missing):
                 names = '、'.join(dict.fromkeys(self._missing))
                 return None, cleaned, f"未定义的常量：{names}（在左下常量框里新增即可）"
-            tree = ast.parse(cleaned, mode='eval')
+            # V5.1：区间占位符 __RNG__n → 该区间的数值列表。
+            # 只取「本表真实存在」的格；空行（值为 None）不参与平均/最值，
+            # 与 WPS/Excel 的 AVERAGE 语义一致（跳过空白格）。
+            # 占位符在 clean() 里写成 __RNG__n_LIST 的形式，
+            # 求值时替换成真正的 Python 列表字面量 [1.0, 2.0]。
+            ranges = {}
+            for key, cells in (self.ranges or {}).items():
+                vals = []
+                for addr in cells:
+                    v = context.get(addr)
+                    if v is not None:
+                        vals.append(float(v))
+                ranges[key] = vals
+
+            def _expand_placeholder(m):
+                key = m.group(0)
+                vals = ranges.get(key)
+                if vals is None:
+                    return key
+                return '[' + ','.join(repr(v) for v in vals) + ']'
+            expr_for_eval = re.sub(r'__RNG__\d+', _expand_placeholder, cleaned)
+            tree = ast.parse(expr_for_eval, mode='eval')
             # 上下文直接交给求值器（大表反复求值时省掉一次整体复制；
             # 求值是同步的，期间调用方不会改动这个 dict）
             variables = context
@@ -509,7 +633,15 @@ class FormulaEngine:
             val = ev.visit(tree)
             if isinstance(val, bool):
                 val = int(val)
-            return float(val), cleaned, None
+            # 展示用表达式：把 __RNG__n 还原成可读的区间文本
+            shown = cleaned
+            if self.ranges:
+                for key, cells in self.ranges.items():
+                    if cells:
+                        shown = shown.replace(key, '%s:%s' % (cells[0], cells[-1]))
+                    else:
+                        shown = shown.replace(key, '(空区间)')
+            return float(val), shown, None
         except FormulaError as e:
             return None, locals().get('cleaned', ''), str(e)
         except SyntaxError as e:

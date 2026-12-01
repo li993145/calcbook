@@ -111,12 +111,18 @@ class ColumnLetterBar(QWidget):
             if vis == cur_visual:
                 p.fillRect(rect, QColor('#dce9f7'))
             # 每一列都显示引用字母；标识列用灰色（能引用但不能写公式）
+            # V5.1：明细子目里每一格都能写公式，标识列不再是灰的。
             letter = letters.get(cols[logical]['key'], '')
             if letter:
                 key = str(cols[logical].get('key', ''))
                 from core.model import NON_CALC_COLUMNS
-                p.setPen(QColor('#8a99ab') if key in NON_CALC_COLUMNS
-                         else QColor('#305080'))
+                gray = key in NON_CALC_COLUMNS
+                try:
+                    if self.win._is_detail_section():
+                        gray = False
+                except Exception:
+                    pass
+                p.setPen(QColor('#8a99ab') if gray else QColor('#305080'))
                 p.drawText(rect, Qt.AlignCenter, letter)
             # 列分隔线
             p.setPen(border)
