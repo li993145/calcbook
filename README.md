@@ -182,7 +182,7 @@ V4.4 及更早的全部更新明细见 **[docs/changelog-legacy.md](docs/changel
 
 ### 方式一：直接下载可执行文件（推荐给非技术用户）
 
-下载 `工程量计算书V5.2.exe`（约 58MB），双击运行，免安装：
+下载 `工程量计算书V5.2.exe`（约 60MB），双击运行，免安装：
 
 - [Gitee Release v5.2（点附件下载）](https://gitee.com/li993145/calcbook/releases/tag/v5.2)
 
