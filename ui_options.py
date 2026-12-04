@@ -44,6 +44,10 @@ DEFAULT_OPTIONS = {
     # 快速启动
     'autoload_last': False,         # 自动打开上次编辑工程
     'save_geometry': True,          # 记住上次关闭窗口大小及位置
+    # 自动更新（V5.2）
+    'auto_check_update': True,      # 启动时自动检查更新
+    'auto_download_update': False,  # 有新版时自动下载（默认关，避免悄悄下 58MB）
+    'update_ignored': '',           # 手动「忽略此版本」记下的 tag
     # 编辑辅助功能
     'auto_unit': True,              # 分部单位自动应用到计算式
     'mul_star': True,               # * 号自动翻译为 ×
@@ -78,8 +82,11 @@ def merged_options(raw):
     for key in ('wide_bracket', 'var_autovalue', 'autosave_enabled', 'autoload_last',
                 'save_geometry', 'auto_unit', 'mul_star', 'mul_div', 'mul_plus',
                 'mul_minus', 'bracket_gbq', 'show_helper', 'ribbon_expanded',
-                'paste_gcl', 'show_ref_code', 'level_colors'):
+                'paste_gcl', 'show_ref_code', 'level_colors',
+                'auto_check_update', 'auto_download_update'):
         out[key] = bool(out[key])
+    if not isinstance(out['update_ignored'], str):
+        out['update_ignored'] = ''
     return out
 
 
@@ -337,6 +344,21 @@ class OptionConfigDialog(QDialog):
         fh.addStretch(1)
         left.addWidget(gb)
 
+        # ——— 自动更新（V5.2）———
+        gb = QGroupBox('自动更新')
+        fh = QHBoxLayout(gb)
+        self.chk_check_update = QCheckBox('启动时自动检查更新')
+        self.chk_check_update.setChecked(bool(self.opt.get('auto_check_update')))
+        fh.addWidget(self.chk_check_update)
+        self.chk_auto_dl = QCheckBox('有新版时自动下载')
+        self.chk_auto_dl.setChecked(bool(self.opt.get('auto_download_update')))
+        fh.addWidget(self.chk_auto_dl)
+        fh.addStretch(1)
+        self.btn_check_update = QPushButton('立即检查更新')
+        self.btn_check_update.clicked.connect(self._check_update_now)
+        fh.addWidget(self.btn_check_update)
+        left.addWidget(gb)
+
         # ——— 特殊符号 ———
         gb = QGroupBox('特殊符号（变化在软件重启后生效）')
         fh = QHBoxLayout(gb)
@@ -420,6 +442,12 @@ class OptionConfigDialog(QDialog):
         if dlg.exec_() == QDialog.Accepted:
             self._custom_labels = dlg.labels()
 
+    def _check_update_now(self):
+        """点「立即检查更新」：借主窗口的手动检查入口（主窗口可能是 None）。"""
+        fn = getattr(self.parent(), 'check_update_manual', None)
+        if callable(fn):
+            fn()
+
     # ---------------- 结果 ----------------
     def result_options(self):
         out = dict(self.opt)
@@ -431,6 +459,8 @@ class OptionConfigDialog(QDialog):
         out['default_rows'] = int(self.sp_rows.value())
         out['autoload_last'] = self.chk_autoload.isChecked()
         out['save_geometry'] = self.chk_geom.isChecked()
+        out['auto_check_update'] = self.chk_check_update.isChecked()
+        out['auto_download_update'] = self.chk_auto_dl.isChecked()
         for key, cb in self.helpers.items():
             out[key] = cb.isChecked()
         return out

@@ -24,6 +24,9 @@ args = [
     '--hidden-import=PyQt5.QtCore',
     '--hidden-import=PyQt5.QtGui',
     '--hidden-import=PyQt5.QtWidgets',
+    # V5.2 自动更新要用 QNetworkAccessManager —— 不显式写进来，
+    # 打包后的 exe 里 import core.updater 会直接 ImportError
+    '--hidden-import=PyQt5.QtNetwork',
 ]
 if os.path.exists(file_icon):
     args.append(f'--add-data={file_icon}{os.pathsep}.')

@@ -33,6 +33,7 @@ STYLE_ICONS = {
     'doc': QStyle.SP_FileDialogInfoView,
     'settings': QStyle.SP_FileDialogContentsView,
     'close': QStyle.SP_DialogCloseButton,
+    'update': QStyle.SP_BrowserReload,
 }
 
 

@@ -39,11 +39,13 @@ from ui_options import (DEFAULT_OPTIONS, OptionConfigDialog, ProjectOptionsDialo
 from ui_report import ReportViewerDialog
 from ui_drawing import (encode_img, decode_img, capture_region, img_size,
                         ImageViewerDialog, PreviewPanel)
+from core import updater
+from ui_update import CheckProgressDialog, UpdateDialog
 
 APP_NAME = "工程量计算书"
 # 本表内部复制/剪切的结构化剪贴板格式（多行整行复制 → 粘到任意位置插入行，不覆盖已有数据）
 CB_ROWS_MIME = 'application/x-calcbook-rows'
-APP_VER = "5.1"
+APP_VER = "5.2"
 FILE_EXT = '.gcls'          # 工程文件后缀（内容仍是 JSON，便于排查与迁移）
 # V3.7.3：表格最大行列数与 WPS 表格一致（1048576 行 × 16384 列）
 MAX_ROWS = 1048576
@@ -3935,6 +3937,8 @@ class MainWindow(QMainWindow):
         # 诊断开关（发版时用 set CALCBOOK_DUMP=1 启动，会把面板几何写到 dump 文件）
         if os.environ.get('CALCBOOK_DUMP'):
             QTimer.singleShot(3000, self._dump_geometry)
+        # V5.2：启动后延时静默检查一次更新（网络不通就静默失败，不打扰用户）
+        QTimer.singleShot(8000, self._auto_check_update)
 
     # ---------------- 选项配置读写（V3.7.0）----------------
     def _load_json(self, key, default):
@@ -4582,6 +4586,7 @@ class MainWindow(QMainWindow):
             '关于产品': [
                 ('关于', [
                     ('使用说明', 'doc', self.show_formula_help, '', True),
+                    ('检查更新', 'update', self.check_update_manual, '', True),
                     ('关于产品', 'settings', self.show_about, '', False),
                     ('入群反馈', 'add', self.show_feedback_group, '', True),
                 ]),
@@ -5470,6 +5475,7 @@ class MainWindow(QMainWindow):
         <li><b>自由插入列（V5.1 新增）</b>：表头右键「<b>在左侧添加列 / 在右侧添加列</b>」——<b>新列真的插到你点的那个位置</b>（以前不管点哪儿，一律插到「工程量」后面）。只作用于当前这张表，其它计算书 / 明细表不受影响。<b>插列 / 删列后公式里的单元格地址自动跟着改</b>（在中间插一列，右边列的字母平移，<code>=E1*2</code> 自动改成 <code>=F1*2</code>），计算结果不变；引用了被删列的公式会变成 <code>#REF!</code> 并标红，不会悄悄指向隔壁的列算错数。</li>
         <li><b>合计行插到当前行（V5.1 改）</b>：以前「插入合计行」一律加在表格最后一行，现在<b>插在当前行（或选中区）的下面</b>，汇总「自上一个合计行（或表首）以来到当前行为止」的普通行（不计行不参与）；插几个合计行就分几段，各段各自小计。合计行不参与上级 XJ() 汇总与分类汇总，不会重复计数。</li>
         <li><b>快捷行内置常用函数（V5.1 新增）</b>：表格上方的快捷操作行里，「<b>行高自适应</b>」右边新增一排内置函数按钮——<b>求和 / 平均 / 最大 / 最小 / 计数 / 中位</b>。点一下就把函数模板插到光标处（光标停在括号里，直接填区域即可）；没选中可写公式的格子时，会自动落到当前行的「计算公式」列，不会点了没反应。</li>
+        <li><b>在线自动更新（V5.2 新增）</b>：Ribbon「<b>关于产品 → 检查更新</b>」可随时手动检查有没有新版本；<b>选项配置 → 自动更新</b>里可设「<b>启动时自动检查更新</b>」（默认开，启动 8 秒后静默检查，不打扰干活）和「<b>有新版时自动下载</b>」（默认关，免得悄悄下 58MB）。查到新版会弹出更新窗口，显示版本号与更新内容，点「<b>下载并安装</b>」下载（带进度条），<b>下载完自动校验 SHA256</b>，通过后点「<b>重启并安装</b>」——程序退出、后台完成替换、自动重新打开，<b>文件名保持不变</b>（原来的快捷方式照样能用）。不想升级可点「<b>忽略此版本</b>」，那个版本以后就不再提示。更新源是 Gitee 上的公开发布页，<b>不联网也能正常用</b>（只是查不了更新）。</li>
         <li><b>填充颜色</b>：选中单元格或整行 / 整列后，点「格式」组「填充颜色」，选颜色和应用范围（整行 / 整列 / 仅选中单元格）。优先级为 单元格 &gt; 整行 &gt; 整列；「清除填充」按当前选择自动判断范围。颜色会带到打印、预览和 Excel。</li>
         <li><b>列宽 / 行高</b>：<b>默认自适应</b>——列宽按内容计算并铺满窗口，行高按内容撑高（长公式 / 长备注自动换行），无需手点。手动拖过列宽后自动列宽会关闭，可在左上角角标右键重新勾选「自动列宽 / 自动行高」恢复；把鼠标移到两列（或两行）表头之间的分隔线上<b>双击</b>可只自适应该列 / 该行。</li>
         <li><b>冻结窗格</b>：右键行号「冻结至本行」/ 列头「冻结至本列」，可同时冻结行列；<b>滚动时冻结线以上 / 以左的部分始终固定显示，以下 / 以右的部分随鼠标滚动</b>（V3.7.4 修复：以前编辑过单元格后冻结区会消失不再显示）；冻结区右键也能弹出单元格菜单，双击冻结区单元格仍可编辑；左上角右键「取消全部冻结」。设置随工程保存。</li>
@@ -11125,6 +11131,96 @@ class MainWindow(QMainWindow):
                 % (FILE_EXT, info))
         else:
             QMessageBox.warning(self, '设置失败', '未能写入文件关联：\n%s' % info)
+
+    # ---------------- 自动更新（V5.2）----------------
+    def _set_option(self, key, value):
+        """单独改一项选项并立刻落盘（不影响其它项）。"""
+        d = dict(self.options)
+        d[key] = value
+        try:
+            self.save_options(d)
+        except Exception:
+            pass
+
+    def _start_update_check(self, silent=False):
+        """发起一次更新检查。
+
+        ``silent=True``（启动后自动检查）：失败不弹窗，只在状态栏提示，
+        免得用户正干活被一个弹窗打断；
+        ``silent=False``（手动点「检查更新」）：有结果都给明确提示。
+        """
+        if getattr(self, '_update_checking', False):
+            return
+        self._update_checking = True
+        dlg = None
+        if not silent:
+            dlg = CheckProgressDialog(self, '正在检查更新…')
+            dlg.show()
+        checker = updater.UpdateChecker(APP_VER, parent=self)
+        self._update_checker = checker
+
+        def _finish():
+            self._update_checking = False
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+
+        def _on_new(info):
+            _finish()
+            if (self.opt('update_ignored', '') or '').strip() == info.tag:
+                return                      # 这个版本用户手动忽略过
+            self._show_update_dialog(info)
+
+        def _on_none():
+            _finish()
+            if not silent:
+                QMessageBox.information(
+                    self, APP_NAME, '当前已是最新版本（V%s）。' % APP_VER)
+
+        def _on_fail(msg):
+            _finish()
+            if not silent:
+                QMessageBox.warning(self, APP_NAME, '检查更新失败：\n%s' % msg)
+            else:
+                try:
+                    self.status.showMessage('检查更新失败：%s' % msg, 5000)
+                except Exception:
+                    pass
+
+        checker.checked.connect(_on_new)
+        checker.no_update.connect(_on_none)
+        checker.failed.connect(_on_fail)
+        checker.check()
+
+    def check_update_manual(self, *args):
+        """Ribbon「检查更新」/ 选项配置里的「立即检查更新」。"""
+        self._start_update_check(silent=False)
+
+    def _auto_check_update(self):
+        """启动后延时静默检查一次（选项里可以关掉）。"""
+        if not self.opt('auto_check_update', True):
+            return
+        self._start_update_check(silent=True)
+
+    def _show_update_dialog(self, info):
+        dlg = UpdateDialog(info, APP_VER, self, on_finish=self._on_update_finished)
+        self._update_dialog = dlg
+        dlg.show()
+        if self.opt('auto_download_update', False):
+            try:
+                dlg.start_download()
+            except Exception:
+                pass
+
+    def _on_update_finished(self, ignore=''):
+        if ignore:
+            self._set_option('update_ignored', ignore)
+            try:
+                self.status.showMessage('已忽略版本 %s 的更新提示' % ignore, 5000)
+            except Exception:
+                pass
 
     def show_about(self):
         QMessageBox.about(self, APP_NAME,
